@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动填写
 // @namespace    http://tampermonkey.net/
-// @version      2.2.1
+// @version      2.2.2
 // @description  记录手填问卷答案，按题回填，支持本地备份与恢复
 // @author       You
 // @match        *://*/*
@@ -392,26 +392,38 @@
             return current?.key === key ? target(current.fields, step) : null;
         }
 
-        if (steps.some(step => {
+        for (const [index, step] of steps.entries()) {
             const control = target(question.fields, step);
-            return !control || !enabled(control);
-        })) return false;
+            if (!control || !enabled(control)) {
+                return {
+                    stage: '准备控件',
+                    step: index + 1,
+                    reason: control ? '目标控件被禁用或只读' : '找不到目标控件'
+                };
+            }
+        }
 
         for (const [index, step] of steps.entries()) {
+            if (stopped) return { reason: '已停止' };
+            const atStep = (stage, reason) => ({ stage, reason, step: index + 1 });
             const control = liveTarget(step);
-            if (stopped || !control || !enabled(control)) return false;
+            if (!control) return atStep('回填控件', '题目结构已变化或目标控件已移除');
+            if (!enabled(control)) return atStep('回填控件', '目标控件被禁用或只读');
 
             if (step.text !== undefined) {
-                if (control.value) return false;
+                if (control.value) return atStep('填写文本', '目标控件已有内容');
                 setText(control, step.text);
             } else if (type === 'sort') {
                 const action = control.closest('a[href], button, input');
-                if (rankOf(control) !== 0 || action?.matches('a[href]') ||
-                    (action?.form && ['submit', 'image'].includes(action.type))) return false;
+                if (rankOf(control) !== 0) return atStep('点击排序', '目标已有排序编号或编号无法读取');
+                if (action?.matches('a[href]') || (action?.form && ['submit', 'image'].includes(action.type))) {
+                    return atStep('点击排序', '控件可能触发跳转或提交');
+                }
                 control.click();
                 await wait(100);
                 const updated = liveTarget(step);
-                if (!updated || rankOf(updated) !== index + 1) return false;
+                if (!updated) return atStep('检查排序', '点击后题目或排序控件发生变化');
+                if (rankOf(updated) !== index + 1) return atStep('检查排序', '点击后排序编号没有按预期更新');
             } else if (!control.checked) {
                 control.click();
             }
@@ -426,16 +438,20 @@
                     await wait(60);
                     field = getBlank();
                 }
-                if (stopped || !field || !enabled(field) || (field.value && field.value !== step.blank)) {
-                    return false;
-                }
+                if (stopped) return { reason: '已停止' };
+                if (!field) return atStep('填写补充文本', '选项未选中或补充输入框未出现');
+                if (!enabled(field)) return atStep('填写补充文本', '补充输入框被禁用或只读');
+                if (field.value && field.value !== step.blank) return atStep('填写补充文本', '补充输入框已有不同内容');
                 if (field.value !== step.blank) setText(field, step.blank);
             }
             await wait(45);
         }
         const current = describe(element);
-        if (current?.key !== key) return false;
-        return JSON.stringify(snapshot(current)) === JSON.stringify(answer);
+        if (current?.key !== key) return { stage: '校验结果', reason: '回填后题目不可见或控件结构已变化' };
+        if (JSON.stringify(snapshot(current)) !== JSON.stringify(answer)) {
+            return { stage: '校验结果', reason: '页面实际状态与回填记录不一致' };
+        }
+        return null;
     }
 
     async function fill() {
@@ -471,11 +487,19 @@
                 const answer = recorded ?? legacyAnswer(question, questions, legacy);
                 if (!populated(answer)) continue;
                 activeQuestion = question.element;
-                if (await applyAnswer(question, answer)) {
+                const failure = await applyAnswer(question, answer);
+                if (!failure) {
                     filled++;
                     if (recorded === undefined && !stopped) saveAnswer(question.key, answer);
                 } else if (!stopped) {
                     failed++;
+                    console.warn('[问卷助手] 回填失败：%s', failure.reason, {
+                        question: question.title,
+                        visibleQuestionNumber: questions.indexOf(question) + 1,
+                        type: question.type,
+                        source: recorded === undefined ? '旧规则' : '已记录答案',
+                        ...failure
+                    });
                 }
                 activeQuestion = null;
             }
@@ -483,7 +507,12 @@
                 (stopped ? '已停止，' : '') + '已填写 ' + filled + ' 题' +
                 (failed ? '，' + failed + ' 题需检查' : '');
             setStatus(result, failed ? 'warning' : 'success');
-        } catch {
+        } catch (error) {
+            console.error('[问卷助手] 回填中断', {
+                question: activeQuestion ? getTitle(activeQuestion) : undefined,
+                type: activeQuestion ? getType(activeQuestion) : undefined,
+                errorType: error instanceof Error ? error.name : typeof error
+            });
             setStatus('填写中断，请检查当前问卷。', 'error');
         } finally {
             activeQuestion = null;

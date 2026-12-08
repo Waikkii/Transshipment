@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动填写
 // @namespace    http://tampermonkey.net/
-// @version      2.2.5
+// @version      2.2.6
 // @description  记录手填问卷答案，按题回填，支持本地备份与恢复
 // @author       You
 // @match        *://*/*
@@ -21,7 +21,6 @@
     const QUESTION = '.ques-all';
     const TEXT_FIELD = 'textarea, input[type="text"], input:not([type]), input[type="number"]';
     const origin = location.origin;
-    const edited = new WeakMap();
     const pending = new Map();
     let panel;
     let activeQuestion;
@@ -59,6 +58,10 @@
         if (question.querySelector('.el-radio-group')) return 'radio';
         if (question.querySelector('.el-checkbox-group')) return 'checkbox';
         if (question.querySelector('textarea')) return 'fill';
+        if (!question.querySelector('input[type="radio"], input[type="checkbox"]') &&
+            Array.from(question.querySelectorAll(TEXT_FIELD)).some(field => !field.closest('.optionblank'))) {
+            return 'fill';
+        }
         return '';
     }
 
@@ -274,7 +277,6 @@
             other !== element && visible(other) && getTitle(other) === title &&
             describe(other)?.key === question.key);
         if (duplicate) return;
-        edited.set(element, question.key);
         const previous = pending.get(element);
         if (previous?.key !== question.key) persistEdit(element);
         else clearTimeout(previous.timer);
@@ -296,11 +298,99 @@
         if (control.isConnected) control.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
-    function hasCurrentAnswer(question) {
-        const answer = snapshot(question);
+    function hasCurrentAnswer(question, answer = snapshot(question)) {
         if (answer === null || answer.some(value => value !== '')) return true;
         return (question.type === 'radio' || question.type === 'checkbox') &&
             question.fields.some(field => optionBlank(question.element, field.control)?.value);
+    }
+
+    function unnumberedTextKey(key) {
+        const [site, type, title, layout] = JSON.parse(key);
+        if (type !== 'fill') return undefined;
+        // An associated label can repeat the entire question, including its display number.
+        const fields = layout.map(([inputType, label, placeholder]) =>
+            [inputType, titleText(label) === title ? title : label, placeholder]);
+        return JSON.stringify([site, type, title, fields]);
+    }
+
+    function indexTextAnswers(records) {
+        const index = new Map();
+        for (const { key, answer } of records) {
+            const signature = unnumberedTextKey(key);
+            if (!signature) continue;
+            if (!index.has(signature)) {
+                index.set(signature, answer);
+            } else if (JSON.stringify(index.get(signature)) !== JSON.stringify(answer)) {
+                index.set(signature, undefined);
+            }
+        }
+        return index;
+    }
+
+    function explainNoFill(records) {
+        const elements = Array.from(document.querySelectorAll(QUESTION)).filter(visible);
+        const questions = elements.map(describe);
+        const counts = questionCounts(questions.filter(Boolean));
+        const storedKeys = new Set();
+        const byTitle = new Map();
+        let recordsForSite = 0;
+        for (const { key } of records) {
+            const [site, type, title] = JSON.parse(key);
+            if (site === origin) recordsForSite++;
+            storedKeys.add(key);
+            if (!byTitle.has(title)) byTitle.set(title, []);
+            byTitle.get(title).push({ site, type, key });
+        }
+
+        const details = elements.map((element, index) => {
+            const question = questions[index];
+            const title = question?.title || getTitle(element);
+            const type = question?.type || getType(element);
+            const related = byTitle.get(title) || [];
+            let reason;
+            if (!question) {
+                reason = '题目结构无法识别';
+            } else if (counts.get(question.key) > 1) {
+                reason = '页面有重复题目，无法唯一匹配';
+            } else {
+                const current = snapshot(question);
+                if (current === null) reason = '页面答案状态无法识别';
+                else if (hasCurrentAnswer(question, current)) reason = '题目已有内容';
+                else if (storedKeys.has(question.key)) reason = '页面状态已变化，请再试一次';
+                else if (related.some(item => item.site === origin && item.type === type)) {
+                    reason = '题目选项或输入框结构与备份不同';
+                } else if (related.some(item => item.site === origin)) {
+                    reason = '题型与备份不同';
+                } else if (related.some(item => item.type === type)) {
+                    reason = '答案记录属于其他站点';
+                } else {
+                    reason = '题目没有匹配的本地答案';
+                }
+            }
+            return {
+                question: title,
+                visibleQuestionNumber: index + 1,
+                type,
+                reason,
+                key: question?.key,
+                relatedKeys: related.slice(0, 3).map(item => item.key)
+            };
+        });
+
+        const related = details.filter(item => item.relatedKeys.length);
+        const reasons = [...new Set((related.length ? related : details).map(item => item.reason))];
+        let message;
+        if (!elements.length) message = '当前页面没有可见题目';
+        else if (!records.length) message = '本地没有可用答案，请先导入备份';
+        else if (reasons.length === 1) [message] = reasons;
+        else message = '当前题目没有可回填的答案';
+        console.warn('[问卷助手] 没有回填：%s', message, {
+            site: origin,
+            savedRecords: records.length,
+            recordsForSite,
+            details
+        });
+        return message + '。见 Console。';
     }
 
     async function applyAnswer(question, answer) {
@@ -407,6 +497,8 @@
         const attempted = new Set();
         let filled = 0;
         let failed = 0;
+        let records;
+        let textAnswers;
         try {
             let idlePasses = 0;
             while (!stopped && idlePasses < 2) {
@@ -420,8 +512,17 @@
                 }
                 idlePasses = 0;
                 attempted.add(question.key);
-                if (edited.get(question.element) === question.key || hasCurrentAnswer(question)) continue;
-                const answer = readAnswer(question.key);
+                if (hasCurrentAnswer(question)) continue;
+                let answer = readAnswer(question.key);
+                if (answer === undefined && question.type === 'fill') {
+                    records ??= savedAnswerRecords();
+                    textAnswers ??= indexTextAnswers(records);
+                    const signature = unnumberedTextKey(question.key);
+                    if (!questions.some(other => other !== question && other.type === 'fill' &&
+                        unnumberedTextKey(other.key) === signature)) {
+                        answer = textAnswers.get(signature);
+                    }
+                }
                 if (answer === undefined) continue;
                 activeQuestion = question.element;
                 const failure = await applyAnswer(question, answer);
@@ -438,10 +539,13 @@
                 }
                 activeQuestion = null;
             }
-            const result = !stopped && !filled && !failed ? '没有可填写的题目' :
-                (stopped ? '已停止，' : '') + '已填写 ' + filled + ' 题' +
-                (failed ? '，' + failed + ' 题需检查' : '');
-            setStatus(result, failed ? 'warning' : 'success');
+            if (!stopped && !filled && !failed) {
+                setStatus(explainNoFill(savedAnswerRecords()));
+            } else {
+                const result = (stopped ? '已停止，' : '') + '已填写 ' + filled + ' 题' +
+                    (failed ? '，' + failed + ' 题需检查' : '');
+                setStatus(result, failed ? 'warning' : 'success');
+            }
         } catch (error) {
             console.error('[问卷助手] 回填中断', {
                 question: activeQuestion ? getTitle(activeQuestion) : undefined,
@@ -830,7 +934,7 @@
         }
     }
 
-    function createAnswerBackup() {
+    function savedAnswerRecords() {
         const records = [];
 
         for (const storageKey of GM_listValues()) {
@@ -842,6 +946,11 @@
             }
         }
 
+        return records;
+    }
+
+    function createAnswerBackup() {
+        const records = savedAnswerRecords();
         const date = new Date();
         const backup = { format: answerBackupFormat, version: 1, exportedAt: date.toISOString(), records };
         const filename = `survey-answers-${backup.exportedAt.replace(/[:.]/g, '-')}.json`;

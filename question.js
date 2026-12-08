@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         自动填写
 // @namespace    http://tampermonkey.net/
-// @version      2.2.3
+// @version      2.2.4
 // @description  记录手填问卷答案，按题回填，支持本地备份与恢复
 // @author       You
 // @match        *://*/*
 // @run-at       document-idle
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_addValueChangeListener
 // @grant        GM_listValues
 // @grant        GM_registerMenuCommand
 // @grant        GM_download
@@ -247,6 +248,7 @@
         if (!edit) return;
         clearTimeout(edit.timer);
         pending.delete(element);
+        if (!isRecording()) return;
         const current = describe(element);
         const answer = (current?.key === edit.key ? snapshot(current) : null) ?? edit.answer;
         if (answer === null) return;
@@ -264,6 +266,7 @@
         if (!element || (activeQuestion === element && !stopped)) return;
         if (event.type === 'click' ? !target.closest('.sortnum') :
             !target.matches(TEXT_FIELD + ', input[type="radio"], input[type="checkbox"]')) return;
+        if (!isRecording()) return;
         const question = describe(element);
         if (!question) return;
         const title = getTitle(element);
@@ -276,7 +279,8 @@
         if (previous?.key !== question.key) persistEdit(element);
         else clearTimeout(previous.timer);
         const edit = { key: question.key, answer: snapshot(question) };
-        edit.timer = setTimeout(() => persistEdit(element), event.type === 'input' ? 160 : 0);
+        const delay = event.type === 'input' || target.matches(TEXT_FIELD) ? 160 : 0;
+        edit.timer = setTimeout(() => persistEdit(element), delay);
         pending.set(element, edit);
     }
 
@@ -541,6 +545,7 @@
             --hover: #eef3fa;
             --primary: #1665bd;
             --primary-hover: #1056a5;
+            --record-off: #65758d;
             --stop: #b42335;
             --stop-hover: #991b2b;
             --focus: #176ac6;
@@ -580,11 +585,14 @@
         }
         .bar {
             display: flex;
+            flex-wrap: wrap;
+            justify-content: flex-end;
             align-items: center;
             gap: 4px;
             padding: 4px;
             border: 2px solid var(--toolbar-border);
             border-radius: 9px;
+            max-inline-size: calc(100vw - 2 * var(--edge));
         }
         .fill {
             padding-inline: 13px;
@@ -595,6 +603,26 @@
         .fill:disabled { color: var(--muted); background: var(--hover); }
         .stop { color: #fff; background: var(--stop); }
         .stop:hover { color: #fff; background: var(--stop-hover); }
+        .record { padding-inline: 7px; }
+        .record-track {
+            position: relative;
+            inline-size: 24px;
+            block-size: 14px;
+            border-radius: 7px;
+            background: var(--record-off);
+        }
+        .record-track::after {
+            content: "";
+            position: absolute;
+            inset-block-start: 2px;
+            inset-inline-start: 2px;
+            inline-size: 10px;
+            block-size: 10px;
+            border-radius: 50%;
+            background: #fff;
+        }
+        .record[aria-checked="true"] .record-track { background: var(--primary); }
+        .record[aria-checked="true"] .record-track::after { inset-inline-start: 12px; }
         .backup::after {
             content: "";
             inline-size: 6px;
@@ -678,6 +706,7 @@
                 --hover: #26354d;
                 --primary: #1f63b6;
                 --primary-hover: #2157a2;
+                --record-off: #687b97;
                 --focus: #9ab3ff;
                 --good: #73d3b0;
                 --warn: #f7be73;
@@ -724,6 +753,24 @@
         stopButton.hidden = !running;
         fillButton.disabled = running;
 
+        const recordButton = makeButton('记录', 'record', event => {
+            if (!event.isTrusted) return;
+            try {
+                const enabled = !isRecording();
+                GM_setValue(recordingKey, enabled);
+                updateRecordingState(enabled);
+            } catch {
+                setStatus('无法修改记录设置，请检查油猴存储。', 'error');
+            }
+        });
+        recordButton.setAttribute('role', 'switch');
+        recordButton.setAttribute('aria-label', '记录答案');
+        recordButton.setAttribute('aria-checked', String(isRecording()));
+        const recordTrack = document.createElement('span');
+        recordTrack.className = 'record-track';
+        recordTrack.setAttribute('aria-hidden', 'true');
+        recordButton.prepend(recordTrack);
+
         const feedback = document.createElement('div');
         feedback.className = 'feedback';
         const status = document.createElement('span');
@@ -766,10 +813,12 @@
                 toggleBackup(false, true);
             }
         });
-        bar.append(fillButton, stopButton, backupButton);
+        bar.append(fillButton, stopButton, recordButton, backupButton);
         below.append(backupMenu, feedback);
         root.append(bar, below);
-        const mounted = { host, fill: fillButton, stop: stopButton, status, feedback, dismiss, toggleBackup };
+        const mounted = {
+            host, fill: fillButton, stop: stopButton, record: recordButton, status, feedback, dismiss, toggleBackup
+        };
         document.body.append(host);
         panel = mounted;
         scheduleAutomaticBackup();
@@ -786,6 +835,7 @@
 
     // Answer storage and file backup are initialized before questionnaire events.
     const answerKeyPrefix = 'survey-answer:';
+    const recordingKey = 'survey-recording-enabled';
     const answerBackupFormat = 'survey-answer-backup';
     const legacyRulesPrefix = 'survey-legacy:';
     const legacyBackupFormat = 'survey-legacy-rules';
@@ -798,6 +848,18 @@
     let automaticBackupTimer;
     let automaticBackupRunning = false;
     let lastBackupAttempt = 0;
+
+    function isRecording() {
+        return GM_getValue(recordingKey, false) === true;
+    }
+
+    function updateRecordingState(enabled) {
+        if (panel?.host.isConnected) panel.record.setAttribute('aria-checked', String(enabled));
+        if (enabled) return;
+        for (const { timer } of pending.values()) clearTimeout(timer);
+        pending.clear();
+        if (panel?.status.textContent === '已记录') clearStatus(panel);
+    }
 
     function isStoredAnswerValid(key, record) {
         return record !== null && typeof record === 'object' &&
@@ -815,7 +877,7 @@
     }
 
     function saveAnswer(key, answer) {
-        if (!isAnswerValid(key, answer) || !populated(answer)) return;
+        if (!isRecording() || !isAnswerValid(key, answer) || !populated(answer)) return;
         const storageKey = answerKeyPrefix + key;
         const previous = GM_getValue(storageKey, null);
         if (isStoredAnswerValid(key, previous) && JSON.stringify(previous.answer) === JSON.stringify(answer)) return;
@@ -1133,10 +1195,16 @@
         if (document.visibilityState === 'hidden') flushEdits();
     });
     document.addEventListener('focusout', event => {
+        if (panel && event.relatedTarget === panel.host) return;
         if (event.target instanceof Element) persistEdit(event.target.closest(QUESTION));
     }, true);
     window.addEventListener('pagehide', flushEdits);
     mountPanel();
+    if (typeof GM_addValueChangeListener === 'function') {
+        GM_addValueChangeListener(recordingKey, (_key, _oldValue, value, remote) => {
+            if (remote) updateRecordingState(value === true);
+        });
+    }
     new MutationObserver(mountPanel).observe(document.documentElement, { childList: true, subtree: true });
     if (window.top === window) registerBackupMenus();
 })();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动填写
 // @namespace    http://tampermonkey.net/
-// @version      2.2.4
+// @version      2.2.5
 // @description  记录手填问卷答案，按题回填，支持本地备份与恢复
 // @author       You
 // @match        *://*/*
@@ -303,71 +303,6 @@
             question.fields.some(field => optionBlank(question.element, field.control)?.value);
     }
 
-    // Legacy rules have no option fingerprints. Resolve them against the live question.
-    function legacyAnswer(question, questions, rules) {
-        const { type, title, fields } = question;
-        const sameType = rules.filter(rule => rule.type === type);
-        const exact = sameType.filter(rule => titleText(rule.question) === title);
-        const matches = exact.length ? exact : sameType.filter(rule => legacyTitleMatches(rule, title));
-        if (matches.length !== 1) return;
-        const rule = matches[0];
-        const competingQuestions = questions.filter(candidate => candidate.type === type &&
-            (exact.length ? candidate.title === title : legacyTitleMatches(rule, candidate.title)));
-        if (competingQuestions.length !== 1) return;
-
-        const { value } = rule;
-        if (type === 'fill') return fields.length === 1 ? [value] : undefined;
-        if (type === 'radio') {
-            const option = legacyField(value, fields, true);
-            return option ? [[option.id, '']] : undefined;
-        }
-        if (type === 'sort') {
-            const ordered = value.map(label => legacyField(label, fields)?.id);
-            return unique(ordered) ? ordered : undefined;
-        }
-        if (type === 'matrix') {
-            const answer = fields.map(() => '');
-            for (const [rowLabel, choice] of Object.entries(value)) {
-                const row = legacyField(rowLabel, fields);
-                const option = row && legacyField(choice, row.options, true);
-                if (!option || answer[fields.indexOf(row)]) return;
-                answer[fields.indexOf(row)] = option.id;
-            }
-            return answer;
-        }
-
-        const selected = new Map();
-        for (const item of value) {
-            const label = typeof item === 'string' ? item : item.option;
-            const option = legacyField(label, fields);
-            if (!option || selected.has(option.id)) return;
-            selected.set(option.id, typeof item === 'string' ? '' : (item.fill || ''));
-        }
-        for (const label of rule.inverse || []) {
-            const option = legacyField(label, fields);
-            if (option) selected.delete(option.id);
-        }
-        return [...selected].sort(([a], [b]) => a < b ? -1 : Number(a > b));
-    }
-
-    function legacyTitleMatches(rule, title) {
-        // Only plain keyword patterns are reusable; imported regular expressions never run.
-        if ((rule.flags !== '' && rule.flags !== 'i') || /[\\^$.*+?()[\]{}|]/.test(rule.pattern)) return false;
-        const keyword = normalize(rule.pattern).toLowerCase();
-        return Boolean(keyword) && title.toLowerCase().includes(keyword);
-    }
-
-    function legacyField(label, fields, allowValue = false) {
-        const expected = normalize(label).toLowerCase();
-        if (!expected) return;
-        const byTitle = fields.filter(field => field.id.toLowerCase() === expected);
-        if (byTitle.length) return byTitle.length === 1 ? byTitle[0] : undefined;
-        if (!allowValue || expected === 'on') return;
-        const byValue = fields.filter(field =>
-            normalize(field.control.getAttribute('value') || '').toLowerCase() === expected);
-        return byValue.length === 1 ? byValue[0] : undefined;
-    }
-
     async function applyAnswer(question, answer) {
         const { element, type, key } = question;
         let steps;
@@ -473,7 +408,6 @@
         let filled = 0;
         let failed = 0;
         try {
-            const legacy = readLegacyRules(origin);
             let idlePasses = 0;
             while (!stopped && idlePasses < 2) {
                 const questions = visibleQuestions();
@@ -487,21 +421,18 @@
                 idlePasses = 0;
                 attempted.add(question.key);
                 if (edited.get(question.element) === question.key || hasCurrentAnswer(question)) continue;
-                const recorded = readAnswer(question.key);
-                const answer = recorded ?? legacyAnswer(question, questions, legacy);
-                if (!populated(answer)) continue;
+                const answer = readAnswer(question.key);
+                if (answer === undefined) continue;
                 activeQuestion = question.element;
                 const failure = await applyAnswer(question, answer);
                 if (!failure) {
                     filled++;
-                    if (recorded === undefined && !stopped) saveAnswer(question.key, answer);
                 } else if (!stopped) {
                     failed++;
                     console.warn('[问卷助手] 回填失败：%s', failure.reason, {
                         question: question.title,
                         visibleQuestionNumber: questions.indexOf(question) + 1,
                         type: question.type,
-                        source: recorded === undefined ? '旧规则' : '已记录答案',
                         ...failure
                     });
                 }
@@ -837,8 +768,6 @@
     const answerKeyPrefix = 'survey-answer:';
     const recordingKey = 'survey-recording-enabled';
     const answerBackupFormat = 'survey-answer-backup';
-    const legacyRulesPrefix = 'survey-legacy:';
-    const legacyBackupFormat = 'survey-legacy-rules';
     const automaticBackupKey = 'survey-automatic-backup';
     const lastAutomaticBackupKey = 'survey-last-automatic-backup';
     const lastManualBackupKey = 'survey-last-manual-backup';
@@ -891,56 +820,6 @@
         scheduleAutomaticBackup();
     }
 
-    function isLegacyRules(records) {
-        const strings = list => Array.isArray(list) && list.every(item => typeof item === 'string');
-        return Array.isArray(records) && records.every(rule => {
-            if (typeof rule?.question !== 'string' || typeof rule?.pattern !== 'string' ||
-                !rule.pattern || typeof rule.flags !== 'string') return false;
-            const { type, value, inverse } = rule;
-            switch (type) {
-                case 'radio':
-                case 'fill':
-                    return typeof value === 'string';
-                case 'sort':
-                    return strings(value);
-                case 'matrix':
-                    return value && typeof value === 'object' && !Array.isArray(value) &&
-                        Object.values(value).every(label => typeof label === 'string');
-                case 'checkbox':
-                    return (inverse === undefined || strings(inverse)) && Array.isArray(value) &&
-                        value.every(item => typeof item === 'string' ||
-                            (typeof item?.option === 'string' &&
-                                (item.fill === undefined || typeof item.fill === 'string')));
-                default:
-                    return false;
-            }
-        });
-    }
-
-    function readLegacyRules(site) {
-        const records = GM_getValue(legacyRulesPrefix + site, []);
-        return isLegacyRules(records) ? records.filter(legacyRuleHasAnswer) : [];
-    }
-
-    function legacyRuleHasAnswer({ type, value }) {
-        if (type === 'checkbox') {
-            return populated(value.map(item => typeof item === 'string' ? item : item.option));
-        }
-        if (typeof value === 'string') return Boolean(value.trim());
-        return populated(Array.isArray(value) ? value : Object.values(value));
-    }
-
-    function mergeLegacyRules(site, records, preferIncoming = false) {
-        const current = readLegacyRules(site);
-        const incoming = records.filter(legacyRuleHasAnswer);
-        const identity = rule => JSON.stringify([rule.type, rule.question, rule.pattern, rule.flags]);
-        const ordered = preferIncoming ? [...current, ...incoming] : [...incoming, ...current];
-        const merged = [...new Map(ordered.map(rule => [identity(rule), rule])).values()];
-        if (JSON.stringify(current) === JSON.stringify(merged)) return false;
-        GM_setValue(legacyRulesPrefix + site, merged);
-        return true;
-    }
-
     function isSiteOrigin(site) {
         if (typeof site !== 'string') return false;
         try {
@@ -953,15 +832,8 @@
 
     function createAnswerBackup() {
         const records = [];
-        const legacy = [];
 
         for (const storageKey of GM_listValues()) {
-            if (storageKey.startsWith(legacyRulesPrefix)) {
-                const site = storageKey.slice(legacyRulesPrefix.length);
-                const rules = readLegacyRules(site);
-                if (isSiteOrigin(site) && rules.length) legacy.push({ site, rules });
-                continue;
-            }
             if (!storageKey.startsWith(answerKeyPrefix)) continue;
             const key = storageKey.slice(answerKeyPrefix.length);
             const record = GM_getValue(storageKey, null);
@@ -972,11 +844,10 @@
 
         const date = new Date();
         const backup = { format: answerBackupFormat, version: 1, exportedAt: date.toISOString(), records };
-        if (legacy.length) backup.legacy = legacy;
         const filename = `survey-answers-${backup.exportedAt.replace(/[:.]/g, '-')}.json`;
         return {
             filename,
-            count: records.length + legacy.reduce((total, entry) => total + entry.rules.length, 0),
+            count: records.length,
             blob: new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' })
         };
     }
@@ -1005,22 +876,9 @@
 
     async function importAnswerBackup(file, setStatus) {
         let records;
-        let legacy;
         let ignored;
         try {
             const backup = JSON.parse(await file.text());
-            if (backup?.format === legacyBackupFormat) {
-                if (backup.version !== 1 || !isLegacyRules(backup.records)) throw new Error();
-                if (!panel?.host.isConnected || !isSiteOrigin(origin)) {
-                    setStatus('请在要使用旧答案的问卷页面导入。', 'warning');
-                    return;
-                }
-                const rules = backup.records.filter(legacyRuleHasAnswer);
-                if (mergeLegacyRules(origin, rules, true)) markAnswerChanges();
-                const skipped = backup.records.length - rules.length;
-                setStatus(`已导入 ${rules.length} 条旧规则。${skipped ? `跳过 ${skipped} 条空规则。` : ''}点「开始填写」回填。`);
-                return;
-            }
             if (backup?.format !== answerBackupFormat || backup.version !== 1 || !Array.isArray(backup.records)) {
                 throw new Error();
             }
@@ -1033,17 +891,12 @@
             }
             records = [...byKey.values()];
             ignored = backup.records.length - records.length;
-            legacy = backup.legacy === undefined ? [] : backup.legacy;
-            if (!Array.isArray(legacy) ||
-                !legacy.every(entry => isSiteOrigin(entry?.site) && isLegacyRules(entry.rules)) ||
-                new Set(legacy.map(entry => entry.site)).size !== legacy.length) throw new Error();
         } catch {
             setStatus('备份文件无效，请选择脚本导出的 JSON。', 'error');
             return;
         }
 
         let imported = 0;
-        let legacyChanged = false;
         try {
             for (const record of records) {
                 const storageKey = answerKeyPrefix + record.key;
@@ -1052,19 +905,15 @@
                 GM_setValue(storageKey, { answer: record.answer, updatedAt: record.updatedAt });
                 imported++;
             }
-            for (const { site, rules } of legacy) {
-                if (mergeLegacyRules(site, rules)) legacyChanged = true;
-            }
         } catch {
-            if (imported || legacyChanged) markAnswerChanges();
+            if (imported) markAnswerChanges();
             setStatus(`导入中断，已保存 ${imported} 条。请重新导入同一文件。`, 'warning');
             return;
         }
 
-        if (imported || legacyChanged) markAnswerChanges();
+        if (imported) markAnswerChanges();
         const skipped = ignored ? ` 跳过 ${ignored} 条空白或重复记录。` : '';
-        const restored = legacy.length ? ` 已合并 ${legacy.length} 个网站的旧规则。` : '';
-        setStatus(`已导入 ${imported} 条，保留本地 ${records.length - imported} 条。${skipped}${restored}`, 'success');
+        setStatus(`已导入 ${imported} 条，保留本地 ${records.length - imported} 条。${skipped}`, 'success');
     }
 
     function chooseAnswerBackup(setStatus) {

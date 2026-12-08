@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动填写
 // @namespace    http://tampermonkey.net/
-// @version      2.2.6
+// @version      2.2.7
 // @description  记录手填问卷答案，按题回填，支持本地备份与恢复
 // @author       You
 // @match        https://usermgt.betaclub.huawei.com/*
@@ -20,6 +20,10 @@
 
     const QUESTION = '.ques-all';
     const TEXT_FIELD = 'textarea, input[type="text"], input:not([type]), input[type="number"]';
+    const QUESTION_CONTROL = 'input:not([type="hidden"], [type="button"], [type="submit"], [type="reset"], [type="image"]), ' +
+        'textarea, select, .sortnum, ' +
+        '[role="radio"], [role="checkbox"], [role="combobox"], [contenteditable="true"]';
+    const QUESTION_SETTLE_TIME = 1500;
     const origin = location.origin;
     const pending = new Map();
     let panel;
@@ -38,40 +42,63 @@
     const titleText = text => normalize(text)
         .replace(/^(?:第\s*[0-9０-９]+\s*题\s*[.、:：．]?\s*|[0-9０-９]+\s*[.、．)）](?![0-9０-９])\s*)/, '');
 
-    function getTitle(element) {
-        const label = element.querySelector('.original_subject') || element.querySelector('.el-form-item__label');
-        if (!label) return '';
-        const copy = label.cloneNode(true);
-        copy.querySelectorAll('.questionType, input, textarea').forEach(node => node.remove());
-        return titleText(copy.textContent);
+    function ownedElements(root, selector, question = root) {
+        return Array.from(root.querySelectorAll(selector)).filter(node => node.closest(QUESTION) === question);
     }
 
-    function getType(question) {
-        const label = question.querySelector('.questionType')?.textContent || '';
-        if (label.includes('矩阵单选')) return 'matrix';
-        if (label.includes('排序')) return 'sort';
-        if (label.includes('多选')) return 'checkbox';
-        if (label.includes('单选')) return 'radio';
-        if (label.includes('填空')) return 'fill';
-        if (question.querySelector('table.table-ques')) return 'matrix';
-        if (question.querySelector('.sortnum')) return 'sort';
-        if (question.querySelector('.el-radio-group')) return 'radio';
-        if (question.querySelector('.el-checkbox-group')) return 'checkbox';
-        if (question.querySelector('textarea')) return 'fill';
-        if (!question.querySelector('input[type="radio"], input[type="checkbox"]') &&
-            Array.from(question.querySelectorAll(TEXT_FIELD)).some(field => !field.closest('.optionblank'))) {
-            return 'fill';
+    function labelText(element, omitted = '') {
+        if (!element) return '';
+        const selector = omitted ? QUESTION + ', ' + omitted : QUESTION;
+        if (!element.querySelector(selector)) return normalize(element.textContent);
+        const copy = element.cloneNode(true);
+        copy.querySelectorAll(selector).forEach(node => node.remove());
+        return normalize(copy.textContent);
+    }
+
+    function getTitle(element) {
+        for (const selector of ['.original_subject', '.el-form-item__label', 'legend']) {
+            for (const label of ownedElements(element, selector)) {
+                const title = titleText(labelText(label, '.questionType, input, textarea'));
+                if (title) return title;
+            }
         }
         return '';
     }
 
+    function getType(question) {
+        const label = ownedElements(question, '.questionType')[0]?.textContent || '';
+        if (label.includes('矩阵单选')) return 'matrix';
+        if (label.includes('矩阵')) return '';
+        if (label.includes('排序')) return 'sort';
+        if (label.includes('多选')) return 'checkbox';
+        if (label.includes('单选')) return 'radio';
+        if (label.includes('填空')) return 'fill';
+        if (ownedElements(question, 'table.table-ques').length) return 'matrix';
+        if (ownedElements(question, '.sortnum').length) return 'sort';
+        if (ownedElements(question, '.el-radio-group').length) return 'radio';
+        if (ownedElements(question, '.el-checkbox-group').length) return 'checkbox';
+        const choices = ownedElements(question, 'input[type="radio"], input[type="checkbox"]');
+        if (choices.length) {
+            if (choices.every(control => control.type === 'checkbox')) return 'checkbox';
+            if (choices.every(control => control.type === 'radio') &&
+                new Set(choices.map(control => control.name)).size === 1) return 'radio';
+            return '';
+        }
+        if (ownedElements(question, TEXT_FIELD).some(field => !field.closest('.optionblank'))) return 'fill';
+        return '';
+    }
+
+    function associatedLabel(control) {
+        const question = control.closest(QUESTION);
+        const labels = [control.closest('label'), ...Array.from(control.labels || [])];
+        return labels.find(label => label && (!label.closest(QUESTION) || label.closest(QUESTION) === question));
+    }
+
     function optionLabel(control) {
-        const label = control.closest('label') || control.labels?.[0];
+        const label = associatedLabel(control);
         if (!label) return '';
-        const source = label.querySelector('.el-radio__label, .el-checkbox__label') || label;
-        const copy = source.cloneNode(true);
-        copy.querySelectorAll('.optionblank, input, textarea').forEach(node => node.remove());
-        return normalize(copy.textContent);
+        const source = ownedElements(label, '.el-radio__label, .el-checkbox__label', control.closest(QUESTION))[0];
+        return labelText(source || label, '.optionblank, input, textarea');
     }
 
     function optionId(control) {
@@ -79,32 +106,37 @@
     }
 
     function choiceFields(question, type) {
-        return Array.from(question.querySelectorAll('input[type="' + type + '"]'))
-            .filter(control => visible(control.closest('label') || control.labels?.[0] || control))
+        return ownedElements(question, 'input[type="' + type + '"]')
+            .filter(control => visible(associatedLabel(control) || control))
             .map(control => ({ id: optionId(control), control })).sort(orderById);
     }
 
     function matrixRows(question) {
-        const rows = Array.from(question.querySelector('table.table-ques')?.rows || []);
-        const header = rows.find(row => !row.querySelector('input[type="radio"]'));
-        return rows.filter(row => visible(row) && row.querySelector('input[type="radio"]')).map(row => {
+        const table = ownedElements(question, 'table.table-ques')[0];
+        const rows = Array.from(table?.rows || [], row => ({
+            row,
+            controls: ownedElements(row, 'input[type="radio"]', question)
+                .filter(control => control.closest('tr') === row)
+        }));
+        const header = rows.find(({ controls }) => !controls.length)?.row;
+        return rows.filter(({ row, controls }) => visible(row) && controls.length).map(({ row, controls }) => {
             const headers = header?.cells.length === row.cells.length &&
                 Array.from(header.cells).every(cell => cell.colSpan === 1 && cell.rowSpan === 1)
-                ? Array.from(header.cells, cell => normalize(cell.textContent)) : [];
-            const options = Array.from(row.querySelectorAll('input[type="radio"]'), control => {
+                ? Array.from(header.cells, cell => labelText(cell)) : [];
+            const options = controls.map(control => {
                 const cell = control.closest('td, th');
                 const column = cell?.parentElement === row ? headers[cell.cellIndex] : '';
                 return { id: column || optionId(control), control };
             }).sort(orderById);
-            return { id: normalize(row.cells[0]?.textContent || ''), options };
+            return { id: labelText(row.cells[0]), options };
         }).sort(orderById);
     }
 
     function sortFields(question) {
-        return Array.from(question.querySelectorAll('.sortnum')).filter(visible).map(control => {
+        return ownedElements(question, '.sortnum').filter(visible).map(control => {
             const container = control.closest('.el-col > div[style*="display: flex"]');
-            const label = container?.querySelector('div[style*="color: rgb(96, 98, 102)"]');
-            return { id: normalize(label?.textContent || ''), control };
+            const label = container && ownedElements(container, 'div[style*="color: rgb(96, 98, 102)"]', question)[0];
+            return { id: labelText(label), control };
         }).sort(orderById);
     }
 
@@ -121,10 +153,10 @@
             if (fields.some(row => !unique(row.options.map(option => option.id)))) return null;
             layout = fields.map(row => [row.id, row.options.map(option => option.id)]);
         } else if (type === 'fill') {
-            fields = Array.from(element.querySelectorAll(TEXT_FIELD)).filter(visible);
+            fields = ownedElements(element, TEXT_FIELD).filter(visible);
             layout = fields.map(field => [
                 field.type,
-                normalize(field.getAttribute('aria-label') || field.labels?.[0]?.textContent || ''),
+                normalize(field.getAttribute('aria-label') || labelText(associatedLabel(field))),
                 normalize(field.placeholder || '')
             ]);
         } else {
@@ -139,11 +171,11 @@
 
     function optionBlank(question, control) {
         const column = control.closest('.el-col');
-        const blanks = column && question.contains(column)
-            ? Array.from(column.querySelectorAll('.optionblank input, .optionblank textarea')) : [];
+        if (column?.closest(QUESTION) !== question) return null;
+        const blanks = ownedElements(column, '.optionblank input, .optionblank textarea', question);
         const textFields = blanks.filter(field => field.matches(TEXT_FIELD) && visible(field));
-        const choices = column?.querySelectorAll('input[type="' + control.type + '"]');
-        return choices?.length === 1 && textFields.length === 1 ? textFields[0] : null;
+        const choices = ownedElements(column, 'input[type="' + control.type + '"]', question);
+        return choices.length === 1 && textFields.length === 1 ? textFields[0] : null;
     }
 
     function rankOf(control) {
@@ -272,9 +304,13 @@
         if (!isRecording()) return;
         const question = describe(element);
         if (!question) return;
-        const title = getTitle(element);
+        const control = event.type === 'click' ? target.closest('.sortnum') : target;
+        const fields = question.type === 'matrix' ? question.fields.flatMap(row => row.options) : question.fields;
+        const isChoice = question.type === 'radio' || question.type === 'checkbox';
+        if (!fields.some(field => field === control || field.control === control ||
+            (isChoice && field.control.checked && optionBlank(element, field.control) === control))) return;
         const duplicate = Array.from(document.querySelectorAll(QUESTION)).some(other =>
-            other !== element && visible(other) && getTitle(other) === title &&
+            other !== element && visible(other) && getTitle(other) === question.title &&
             describe(other)?.key === question.key);
         if (duplicate) return;
         const previous = pending.get(element);
@@ -327,8 +363,9 @@
         return index;
     }
 
-    function explainNoFill(records) {
-        const elements = Array.from(document.querySelectorAll(QUESTION)).filter(visible);
+    function reportSkippedQuestions(records, attempted) {
+        const elements = Array.from(document.querySelectorAll(QUESTION)).filter(element =>
+            visible(element) && ownedElements(element, QUESTION_CONTROL + ', .questionType').length);
         const questions = elements.map(describe);
         const counts = questionCounts(questions.filter(Boolean));
         const storedKeys = new Set();
@@ -347,9 +384,10 @@
             const title = question?.title || getTitle(element);
             const type = question?.type || getType(element);
             const related = byTitle.get(title) || [];
+            const sameType = related.filter(item => item.site === origin && item.type === type);
             let reason;
             if (!question) {
-                reason = '题目结构无法识别';
+                reason = title ? '题目结构无法识别' : '题干无法识别';
             } else if (counts.get(question.key) > 1) {
                 reason = '页面有重复题目，无法唯一匹配';
             } else {
@@ -357,7 +395,7 @@
                 if (current === null) reason = '页面答案状态无法识别';
                 else if (hasCurrentAnswer(question, current)) reason = '题目已有内容';
                 else if (storedKeys.has(question.key)) reason = '页面状态已变化，请再试一次';
-                else if (related.some(item => item.site === origin && item.type === type)) {
+                else if (sameType.length) {
                     reason = '题目选项或输入框结构与备份不同';
                 } else if (related.some(item => item.site === origin)) {
                     reason = '题型与备份不同';
@@ -367,15 +405,39 @@
                     reason = '题目没有匹配的本地答案';
                 }
             }
+            let optionDifferences;
+            if (reason === '题目选项或输入框结构与备份不同' && ['radio', 'checkbox', 'sort'].includes(type)) {
+                const pageOptions = JSON.parse(question.key)[3];
+                optionDifferences = sameType.slice(0, 3).map(({ key }) => {
+                    const backupOptions = JSON.parse(key)[3];
+                    return {
+                        onlyOnPage: pageOptions.filter(option => !backupOptions.includes(option)),
+                        onlyInBackup: backupOptions.filter(option => !pageOptions.includes(option))
+                    };
+                });
+            }
             return {
-                question: title,
+                question: title || '（题干未识别）',
                 visibleQuestionNumber: index + 1,
                 type,
                 reason,
                 key: question?.key,
-                relatedKeys: related.slice(0, 3).map(item => item.key)
+                relatedKeys: (sameType.length ? sameType : related).slice(0, 3).map(item => item.key),
+                optionDifferences,
+                controlTypes: question ? undefined : [...new Set(ownedElements(element, QUESTION_CONTROL).map(control =>
+                    control.matches('input') ? 'input:' + control.type :
+                        (control.getAttribute('role') || control.localName)))]
             };
         });
+
+        if (attempted) {
+            const skipped = details.filter(item => !attempted.has(item.key) &&
+                item.reason !== '题目已有内容' && (!item.key || item.relatedKeys.length));
+            if (skipped.length) {
+                console.warn('[问卷助手] 部分题目没有回填', { site: origin, details: skipped });
+            }
+            return;
+        }
 
         const related = details.filter(item => item.relatedKeys.length);
         const reasons = [...new Set((related.length ? related : details).map(item => item.reason))];
@@ -495,37 +557,45 @@
         if (focusStop) panel.stop.focus({ preventScroll: true });
         setStatus('正在填写…', 'progress');
         const attempted = new Set();
+        const answers = new Map();
         let filled = 0;
         let failed = 0;
         let records;
         let textAnswers;
         try {
-            let idlePasses = 0;
-            while (!stopped && idlePasses < 2) {
+            let settleUntil = performance.now() + QUESTION_SETTLE_TIME;
+            while (!stopped) {
                 const questions = visibleQuestions();
                 const counts = questionCounts(questions);
-                const question = questions.find(({ key }) => !attempted.has(key) && counts.get(key) === 1);
-                if (!question) {
-                    idlePasses++;
-                    if (idlePasses < 2) await wait(200);
+                let next;
+                for (const question of questions) {
+                    if (attempted.has(question.key) || counts.get(question.key) !== 1) continue;
+                    if (!answers.has(question.key)) answers.set(question.key, readAnswer(question.key));
+                    let answer = answers.get(question.key);
+                    if (answer === undefined && question.type === 'fill') {
+                        records ??= savedAnswerRecords();
+                        textAnswers ??= indexTextAnswers(records);
+                        const signature = unnumberedTextKey(question.key);
+                        if (!questions.some(other => other !== question && other.type === 'fill' &&
+                            unnumberedTextKey(other.key) === signature)) {
+                            answer = textAnswers.get(signature);
+                        }
+                    }
+                    if (answer === undefined || hasCurrentAnswer(question)) continue;
+                    next = { question, answer };
+                    break;
+                }
+                if (!next) {
+                    const remaining = settleUntil - performance.now();
+                    if (remaining <= 0) break;
+                    await wait(Math.min(100, remaining));
                     continue;
                 }
-                idlePasses = 0;
+                const { question, answer } = next;
                 attempted.add(question.key);
-                if (hasCurrentAnswer(question)) continue;
-                let answer = readAnswer(question.key);
-                if (answer === undefined && question.type === 'fill') {
-                    records ??= savedAnswerRecords();
-                    textAnswers ??= indexTextAnswers(records);
-                    const signature = unnumberedTextKey(question.key);
-                    if (!questions.some(other => other !== question && other.type === 'fill' &&
-                        unnumberedTextKey(other.key) === signature)) {
-                        answer = textAnswers.get(signature);
-                    }
-                }
-                if (answer === undefined) continue;
                 activeQuestion = question.element;
                 const failure = await applyAnswer(question, answer);
+                settleUntil = performance.now() + QUESTION_SETTLE_TIME;
                 if (!failure) {
                     filled++;
                 } else if (!stopped) {
@@ -540,11 +610,12 @@
                 activeQuestion = null;
             }
             if (!stopped && !filled && !failed) {
-                setStatus(explainNoFill(savedAnswerRecords()));
+                setStatus(reportSkippedQuestions(savedAnswerRecords()));
             } else {
                 const result = (stopped ? '已停止，' : '') + '已填写 ' + filled + ' 题' +
                     (failed ? '，' + failed + ' 题需检查' : '');
                 setStatus(result, failed ? 'warning' : 'success');
+                if (!stopped && filled) reportSkippedQuestions(records ?? savedAnswerRecords(), attempted);
             }
         } catch (error) {
             console.error('[问卷助手] 回填中断', {
@@ -753,7 +824,7 @@
 
     function mountPanel() {
         if (panel?.host.isConnected || !document.body || !document.querySelector(QUESTION) ||
-            !document.querySelector(QUESTION + ' .original_subject, ' + QUESTION + ' .el-form-item__label')) return;
+            !document.querySelector(QUESTION + ' :is(.original_subject, .el-form-item__label, legend)')) return;
         const host = document.createElement('div');
         host.id = 'auto-fill-panel';
         const root = host.attachShadow({ mode: 'open' });

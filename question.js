@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动填写
 // @namespace    http://tampermonkey.net/
-// @version      2.2.2
+// @version      2.2.3
 // @description  记录手填问卷答案，按题回填，支持本地备份与恢复
 // @author       You
 // @match        *://*/*
@@ -207,7 +207,7 @@
     }
 
     function populated(answer) {
-        return answer?.some(value => value !== '') || false;
+        return answer?.some(value => typeof value !== 'string' || value.trim() !== '') || false;
     }
 
     function visibleQuestions() {
@@ -294,7 +294,7 @@
 
     function hasCurrentAnswer(question) {
         const answer = snapshot(question);
-        if (answer === null || populated(answer)) return true;
+        if (answer === null || answer.some(value => value !== '')) return true;
         return (question.type === 'radio' || question.type === 'checkbox') &&
             question.fields.some(field => optionBlank(question.element, field.control)?.value);
     }
@@ -805,13 +805,17 @@
             isAnswerValid(key, record.answer);
     }
 
+    function isReusableRecord(key, record) {
+        return isStoredAnswerValid(key, record) && populated(record.answer);
+    }
+
     function readAnswer(key) {
         const record = GM_getValue(answerKeyPrefix + key, null);
-        return isStoredAnswerValid(key, record) ? record.answer : undefined;
+        return isReusableRecord(key, record) ? record.answer : undefined;
     }
 
     function saveAnswer(key, answer) {
-        if (!isAnswerValid(key, answer)) return;
+        if (!isAnswerValid(key, answer) || !populated(answer)) return;
         const storageKey = answerKeyPrefix + key;
         const previous = GM_getValue(storageKey, null);
         if (isStoredAnswerValid(key, previous) && JSON.stringify(previous.answer) === JSON.stringify(answer)) return;
@@ -853,13 +857,22 @@
 
     function readLegacyRules(site) {
         const records = GM_getValue(legacyRulesPrefix + site, []);
-        return isLegacyRules(records) ? records : [];
+        return isLegacyRules(records) ? records.filter(legacyRuleHasAnswer) : [];
+    }
+
+    function legacyRuleHasAnswer({ type, value }) {
+        if (type === 'checkbox') {
+            return populated(value.map(item => typeof item === 'string' ? item : item.option));
+        }
+        if (typeof value === 'string') return Boolean(value.trim());
+        return populated(Array.isArray(value) ? value : Object.values(value));
     }
 
     function mergeLegacyRules(site, records, preferIncoming = false) {
         const current = readLegacyRules(site);
+        const incoming = records.filter(legacyRuleHasAnswer);
         const identity = rule => JSON.stringify([rule.type, rule.question, rule.pattern, rule.flags]);
-        const ordered = preferIncoming ? [...current, ...records] : [...records, ...current];
+        const ordered = preferIncoming ? [...current, ...incoming] : [...incoming, ...current];
         const merged = [...new Map(ordered.map(rule => [identity(rule), rule])).values()];
         if (JSON.stringify(current) === JSON.stringify(merged)) return false;
         GM_setValue(legacyRulesPrefix + site, merged);
@@ -890,7 +903,7 @@
             if (!storageKey.startsWith(answerKeyPrefix)) continue;
             const key = storageKey.slice(answerKeyPrefix.length);
             const record = GM_getValue(storageKey, null);
-            if (isStoredAnswerValid(key, record)) {
+            if (isReusableRecord(key, record)) {
                 records.push({ key, answer: record.answer, updatedAt: record.updatedAt });
             }
         }
@@ -931,6 +944,7 @@
     async function importAnswerBackup(file, setStatus) {
         let records;
         let legacy;
+        let ignored;
         try {
             const backup = JSON.parse(await file.text());
             if (backup?.format === legacyBackupFormat) {
@@ -939,22 +953,24 @@
                     setStatus('请在要使用旧答案的问卷页面导入。', 'warning');
                     return;
                 }
-                if (mergeLegacyRules(origin, backup.records, true)) markAnswerChanges();
-                setStatus(`已导入 ${backup.records.length} 条旧规则。点「开始填写」回填。`);
+                const rules = backup.records.filter(legacyRuleHasAnswer);
+                if (mergeLegacyRules(origin, rules, true)) markAnswerChanges();
+                const skipped = backup.records.length - rules.length;
+                setStatus(`已导入 ${rules.length} 条旧规则。${skipped ? `跳过 ${skipped} 条空规则。` : ''}点「开始填写」回填。`);
                 return;
             }
             if (backup?.format !== answerBackupFormat || backup.version !== 1 || !Array.isArray(backup.records)) {
                 throw new Error();
             }
-            const seen = new Set();
+            const byKey = new Map();
             for (const record of backup.records) {
-                if (typeof record?.key !== 'string' || seen.has(record.key) ||
-                        !isStoredAnswerValid(record.key, record)) {
-                    throw new Error();
-                }
-                seen.add(record.key);
+                if (!isStoredAnswerValid(record?.key, record)) throw new Error();
+                if (!populated(record.answer)) continue;
+                const previous = byKey.get(record.key);
+                if (!previous || record.updatedAt > previous.updatedAt) byKey.set(record.key, record);
             }
-            records = backup.records;
+            records = [...byKey.values()];
+            ignored = backup.records.length - records.length;
             legacy = backup.legacy === undefined ? [] : backup.legacy;
             if (!Array.isArray(legacy) ||
                 !legacy.every(entry => isSiteOrigin(entry?.site) && isLegacyRules(entry.rules)) ||
@@ -970,7 +986,7 @@
             for (const record of records) {
                 const storageKey = answerKeyPrefix + record.key;
                 const current = GM_getValue(storageKey, null);
-                if (isStoredAnswerValid(record.key, current) && current.updatedAt >= record.updatedAt) continue;
+                if (isReusableRecord(record.key, current) && current.updatedAt >= record.updatedAt) continue;
                 GM_setValue(storageKey, { answer: record.answer, updatedAt: record.updatedAt });
                 imported++;
             }
@@ -984,8 +1000,9 @@
         }
 
         if (imported || legacyChanged) markAnswerChanges();
+        const skipped = ignored ? ` 跳过 ${ignored} 条空白或重复记录。` : '';
         const restored = legacy.length ? ` 已合并 ${legacy.length} 个网站的旧规则。` : '';
-        setStatus(`已导入 ${imported} 条，保留本地 ${records.length - imported} 条。${restored}`, 'success');
+        setStatus(`已导入 ${imported} 条，保留本地 ${records.length - imported} 条。${skipped}${restored}`, 'success');
     }
 
     function chooseAnswerBackup(setStatus) {

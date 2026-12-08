@@ -4,7 +4,7 @@
 // @version      2.2.6
 // @description  记录手填问卷答案，按题回填，支持本地备份与恢复
 // @author       You
-// @match        *://*/*
+// @match        https://usermgt.betaclub.huawei.com/*
 // @run-at       document-idle
 // @grant        GM_getValue
 // @grant        GM_setValue

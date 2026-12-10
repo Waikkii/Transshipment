@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         自动填写
 // @namespace    http://tampermonkey.net/
-// @version      2.3.0
+// @version      2.3.1
 // @description  记录手填问卷答案，按题回填，支持本地备份与恢复
 // @author       You
 // @match        https://usermgt.betaclub.huawei.com/*
@@ -23,13 +23,16 @@
     const QUESTION_CONTROL = 'input:not([type="hidden"], [type="button"], [type="submit"], [type="reset"], [type="image"]), ' +
         'textarea, select, .sortnum, ' +
         '[role="radio"], [role="checkbox"], [role="combobox"], [contenteditable="true"]';
+    const SELECT = '.el-select';
+    const SELECT_TAGS = SELECT + ' .el-select__tags';
+    const SELECT_INPUT = 'input.el-input__inner';
+    const SELECT_OPTION = '.el-select-dropdown__item';
     const QUESTION_SETTLE_TIME = 1500;
-    const MULTI_SELECT = '.el-select .el-select__tags';
     const origin = location.origin;
     const pending = new Map();
     let panel;
     let activeQuestion;
-    let selectEditing;
+    let editingSelectQuestion;
     let running = false;
     let stopped = false;
 
@@ -71,7 +74,7 @@
         const label = ownedElements(question, '.questionType')[0]?.textContent || '';
         if (label.includes('矩阵单选')) return 'matrix';
         if (label.includes('矩阵')) return '';
-        if (ownedElements(question, MULTI_SELECT).length) return 'multiselect';
+        if (ownedElements(question, SELECT_TAGS).length) return 'multiselect';
         if (label.includes('排序')) return 'sort';
         if (label.includes('多选')) return 'checkbox';
         if (label.includes('单选')) return 'radio';
@@ -143,16 +146,14 @@
         }).sort(orderById);
     }
 
-    function selectTags(select) {
-        return Array.from(select.querySelectorAll('.el-select__tags .el-select__tags-text'))
-            .map(text => ({ id: normalize(text.textContent), tag: text.closest('.el-tag') }))
-            .filter(option => option.id)
-            .sort(orderById);
+    function selectedLabels(element) {
+        return Array.from(element.querySelectorAll('.el-select__tags .el-select__tags-text'),
+            tag => normalize(tag.textContent)).filter(Boolean).sort();
     }
 
-    function selectControls(question) {
-        return ownedElements(question, '.el-select')
-            .filter(select => ownedElements(select, MULTI_SELECT, question).length && visible(select))
+    function multiselectFields(question) {
+        return ownedElements(question, SELECT)
+            .filter(select => ownedElements(select, SELECT_TAGS, question).length && visible(select))
             .map((control, index) => ({ id: '#' + (index + 1), control }));
     }
 
@@ -175,11 +176,10 @@
                 normalize(field.getAttribute('aria-label') || labelText(associatedLabel(field))),
                 normalize(field.placeholder || '')
             ]);
-        } else if (type === 'multiselect') {
-            fields = selectControls(element);
-            layout = fields.map(field => field.id);
         } else {
-            fields = type === 'sort' ? sortFields(element) : choiceFields(element, type);
+            if (type === 'multiselect') fields = multiselectFields(element);
+            else if (type === 'sort') fields = sortFields(element);
+            else fields = choiceFields(element, type);
             layout = fields.map(field => field.id);
         }
 
@@ -204,10 +204,6 @@
         return Number(text);
     }
 
-    function snapshotSelect(element) {
-        return selectControls(element).flatMap(({ control }) => selectTags(control).map(option => option.id));
-    }
-
     function snapshot(question) {
         const { element, fields, type } = question;
         if (type === 'fill') return fields.map(field => field.value);
@@ -221,7 +217,9 @@
             if (selected.some((field, index) => field.rank !== index + 1)) return null;
             return selected.map(field => field.id);
         }
-        if (type === 'multiselect') return snapshotSelect(question.element);
+        if (type === 'multiselect') {
+            return multiselectFields(element).flatMap(({ control }) => selectedLabels(control));
+        }
         return fields.filter(field => field.control.checked).map(({ id, control }) =>
             [id, optionBlank(element, control)?.value || '']);
     }
@@ -258,7 +256,7 @@
                     answer.every(value => layout.includes(value));
             case 'multiselect':
                 return identities(layout) && strings(answer) && answer.length <= layout.length &&
-                    unique(answer) && answer.every(value => value !== '');
+                    unique(answer);
             case 'radio':
             case 'checkbox':
                 return identities(layout) && (type !== 'radio' || answer.length <= 1) &&
@@ -321,34 +319,34 @@
         }
     }
 
-    function recordSelectEdit(element) {
-        const question = describe(element);
-        if (!question || question.type !== 'multiselect') return;
-        const duplicate = Array.from(document.querySelectorAll(QUESTION)).some(other =>
-            other !== element && visible(other) && getTitle(other) === question.title &&
-            describe(other)?.key === question.key);
-        if (duplicate) return;
-        const previous = pending.get(element);
-        if (previous) clearTimeout(previous.timer);
-        const edit = { key: question.key, answer: snapshot(question) };
-        edit.timer = setTimeout(() => persistEdit(element), 250);
+    function hasDuplicateQuestion({ element, title, key }) {
+        return Array.from(document.querySelectorAll(QUESTION)).some(other =>
+            other !== element && visible(other) && getTitle(other) === title &&
+            describe(other)?.key === key);
+    }
+
+    function scheduleEdit(question, delay) {
+        const { element, key } = question;
+        clearTimeout(pending.get(element)?.timer);
+        const edit = { key, answer: snapshot(question) };
+        edit.timer = setTimeout(() => persistEdit(element), delay);
         pending.set(element, edit);
     }
 
     function recordSelectClick(event) {
         if (!event.isTrusted || !(event.target instanceof Element)) return;
-        const target = event.target;
         if (!isRecording() || running) return;
-        const select = target.closest('.el-select');
-        if (select?.closest(QUESTION) &&
-            ownedElements(select, MULTI_SELECT, select.closest(QUESTION)).length) {
-            selectEditing = select.closest(QUESTION);
+        const target = event.target;
+        const select = target.closest(SELECT);
+        const owner = select?.closest(QUESTION);
+        if (owner && ownedElements(select, SELECT_TAGS, owner).length) {
+            editingSelectQuestion = owner;
         }
-        const dropdownItem = target.closest('.el-select-dropdown__item');
-        const tagClose = target.closest('.el-tag__close');
-        if ((dropdownItem || tagClose) && selectEditing?.isConnected &&
-            ownedElements(selectEditing, MULTI_SELECT).length) {
-            recordSelectEdit(selectEditing);
+        if (!target.closest(SELECT_OPTION + ', .el-tag__close') ||
+            !editingSelectQuestion?.isConnected || !ownedElements(editingSelectQuestion, SELECT_TAGS).length) return;
+        const question = describe(editingSelectQuestion);
+        if (question?.type === 'multiselect' && !hasDuplicateQuestion(question)) {
+            scheduleEdit(question, 250);
         }
     }
 
@@ -367,22 +365,14 @@
         const isChoice = question.type === 'radio' || question.type === 'checkbox';
         if (!fields.some(field => field === control || field.control === control ||
             (isChoice && field.control.checked && optionBlank(element, field.control) === control))) return;
-        const duplicate = Array.from(document.querySelectorAll(QUESTION)).some(other =>
-            other !== element && visible(other) && getTitle(other) === question.title &&
-            describe(other)?.key === question.key);
-        if (duplicate) return;
-        const previous = pending.get(element);
-        if (previous?.key !== question.key) persistEdit(element);
-        else clearTimeout(previous.timer);
-        const edit = { key: question.key, answer: snapshot(question) };
+        if (hasDuplicateQuestion(question)) return;
+        if (pending.get(element)?.key !== question.key) persistEdit(element);
         const delay = event.type === 'input' || target.matches(TEXT_FIELD) ? 160 : 0;
-        edit.timer = setTimeout(() => persistEdit(element), delay);
-        pending.set(element, edit);
+        scheduleEdit(question, delay);
     }
 
     function flushEdits() {
         for (const element of pending.keys()) persistEdit(element);
-        if (selectEditing?.isConnected) persistEdit(selectEditing);
     }
 
     function setText(control, value) {
@@ -517,59 +507,57 @@
     function dropdownFor(select) {
         const dropdowns = Array.from(document.querySelectorAll('.el-select-dropdown')).filter(visible);
         if (dropdowns.length <= 1) return dropdowns[0];
-        const rect = select.getBoundingClientRect();
-        let best;
-        let bestDistance = Infinity;
+        const { bottom } = select.getBoundingClientRect();
+        let closest;
+        let closestDistance = Infinity;
         for (const dropdown of dropdowns) {
-            const distance = Math.abs(dropdown.getBoundingClientRect().top - rect.bottom);
-            if (distance < bestDistance) {
-                bestDistance = distance;
-                best = dropdown;
+            const distance = Math.abs(dropdown.getBoundingClientRect().top - bottom);
+            if (distance < closestDistance) {
+                closestDistance = distance;
+                closest = dropdown;
             }
         }
-        return best;
-    }
-
-    function closeDropdown(select) {
-        select.querySelector('input.el-input__inner')?.click();
+        return closest;
     }
 
     async function applySelectAnswer(question, answer) {
-        const { element, key } = question;
-        const selects = selectControls(element).map(({ control }) => control);
+        const { element } = question;
+        const selects = multiselectFields(element).map(({ control }) => control);
         if (!selects.length) return { stage: '准备控件', reason: '找不到目标控件' };
-        // el-select 的输入框天然 readonly，这里只检查组件是否被禁用。
-        for (const select of selects) {
-            if (!visible(select) || select.matches('.is-disabled') ||
-                Boolean(select.querySelector('.el-input.is-disabled'))) {
-                return { stage: '准备控件', reason: '目标控件被禁用或只读' };
-            }
+        // Element UI uses a read-only input even when the select is enabled.
+        if (selects.some(select => !visible(select) ||
+            select.matches('.is-disabled') || select.querySelector('.el-input.is-disabled'))) {
+            return { stage: '准备控件', reason: '目标控件被禁用或只读' };
         }
-        let remaining = answer.slice();
+
         for (const [index, select] of selects.entries()) {
             if (stopped) return { reason: '已停止' };
-            const atStep = (stage, reason) => ({ stage, reason, step: index + 1 });
-            const input = select.querySelector('input.el-input__inner');
-            input.click();
+            select.querySelector(SELECT_INPUT).click();
             await wait(150);
             if (stopped) return { reason: '已停止' };
             const dropdown = dropdownFor(select);
-            if (!dropdown) return atStep('打开下拉', '下拉选项面板未出现');
-            for (const id of remaining) {
-                if (selectTags(select).some(tag => tag.id === id)) continue;
+            if (!dropdown) return { stage: '打开下拉', reason: '下拉选项面板未出现', step: index + 1 };
+            for (const label of answer) {
+                if (selectedLabels(select).includes(label)) continue;
                 if (stopped) return { reason: '已停止' };
-                const item = Array.from(dropdown.querySelectorAll('.el-select-dropdown__item'))
-                    .filter(visible)
-                    .find(option => normalize(option.textContent) === id);
+                const item = Array.from(dropdown.querySelectorAll(SELECT_OPTION))
+                    .find(option => visible(option) && normalize(option.textContent) === label);
                 if (!item) continue;
                 item.click();
                 await wait(80);
             }
-            closeDropdown(select);
+            select.querySelector(SELECT_INPUT)?.click();
             await wait(120);
         }
-        remaining = remaining.filter(id => !selectTags(element).some(tag => tag.id === id));
-        if (remaining.length) return { stage: '校验结果', reason: '部分选项回填后未生效' };
+
+        const selected = new Set(selectedLabels(element));
+        if (answer.some(label => !selected.has(label))) {
+            return { stage: '校验结果', reason: '部分选项回填后未生效' };
+        }
+        return verifyAnswer(question, answer);
+    }
+
+    function verifyAnswer({ element, key }, answer) {
         const current = describe(element);
         if (current?.key !== key) return { stage: '校验结果', reason: '回填后题目不可见或控件结构已变化' };
         if (JSON.stringify(snapshot(current)) !== JSON.stringify(answer)) {
@@ -661,12 +649,7 @@
             }
             await wait(45);
         }
-        const current = describe(element);
-        if (current?.key !== key) return { stage: '校验结果', reason: '回填后题目不可见或控件结构已变化' };
-        if (JSON.stringify(snapshot(current)) !== JSON.stringify(answer)) {
-            return { stage: '校验结果', reason: '页面实际状态与回填记录不一致' };
-        }
-        return null;
+        return verifyAnswer(question, answer);
     }
 
     async function fill() {
